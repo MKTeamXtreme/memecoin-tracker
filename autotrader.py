@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 
 import aiohttp
 from paper import update_paper_trade
-from pumpportal import fetch_pump_curve_mc_usd
+from pumpportal import fetch_pump_curve_mc_usd, get_sol_price_usd
 from creator_guard import check_creator_risk, record_rugged_coin
 from swap_engine import (
     SwapConfig,
@@ -442,6 +442,7 @@ async def buy_coin(
         actual_entry_mc = entry_mc
         if not PAPER_MODE:
             cfg = _active_swap_cfg(wallet_pubkey, private_key_b58)
+            swap_sol_sent = invest_amt
             res = await buy_token_live(session, cfg, mint, invest_amt)
             if not res.ok:
                 log.error(f"LIVE BUY FAILED | {name} | {res.error}")
@@ -449,10 +450,24 @@ async def buy_coin(
             _live_session_buys += 1
             if res.sol_delta is not None and res.sol_delta < 0:
                 invest_amt = round(abs(res.sol_delta), 6)
-            # Re-read live on-chain MC right after fill confirmation so T1/SL track actual fill price
-            post_mc = await fetch_current_mc(session, mint)
-            if post_mc and post_mc > 0:
-                actual_entry_mc = post_mc
+
+            # Compute EXACT on-chain fill MC from (swap_sol_sent / actual_tokens_received) so a 2s post-buy dip
+            # can never trick Tier 1 into selling early below our true entry price!
+            computed_fill = False
+            if mint.endswith("pump") and res.tokens_received_ui and res.tokens_received_ui > 0:
+                sol_usd = await get_sol_price_usd(session)
+                exact_fill_mc = (swap_sol_sent / res.tokens_received_ui) * 1_000_000_000.0 * sol_usd
+                if entry_mc * 0.35 <= exact_fill_mc <= entry_mc * 3.0:
+                    actual_entry_mc = exact_fill_mc
+                    computed_fill = True
+                    log.info(
+                        f"LIVE FILL COST-BASIS | {name} | Exact fill MC ${actual_entry_mc/1000:.2f}k "
+                        f"({res.tokens_received_ui:,.0f} tokens for {swap_sol_sent:.4f} SOL @ ${sol_usd:.2f}/SOL)"
+                    )
+            if not computed_fill:
+                post_mc = await fetch_current_mc(session, mint)
+                if post_mc and post_mc > 0:
+                    actual_entry_mc = post_mc
             full_reason = f"{full_reason} | LIVE tx:{(res.signature or '')[:8]}.. ({res.router})"
 
         from paper import open_paper_trade

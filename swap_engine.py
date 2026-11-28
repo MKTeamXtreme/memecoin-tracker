@@ -94,6 +94,7 @@ class SwapResult:
     router: str = ""
     sol_delta: Optional[float] = None   # Actual wallet SOL delta (+ on sell, - on buy), None if unavailable
     tokens_sold_raw: int = 0
+    tokens_received_ui: Optional[float] = None  # Actual tokens received on a confirmed buy (for exact fill MC!)
     error: str = ""
 
 
@@ -508,13 +509,17 @@ async def send_and_confirm_tx(
     return False, sig, f"Confirmation timed out after {confirm_timeout_s:.0f}s"
 
 
-async def fetch_tx_sol_delta(
+async def fetch_tx_fill_details(
     session: aiohttp.ClientSession,
     rpc_url: str,
     signature: str,
     wallet_pubkey: str,
-) -> Optional[float]:
-    """Read actual wallet SOL change (in SOL, net of fees) from a confirmed transaction."""
+    mint: str = "",
+) -> Tuple[Optional[float], Optional[float]]:
+    """
+    Read BOTH actual wallet SOL delta (net of fees) AND actual UI token delta for `mint`
+    from a confirmed transaction in a single RPC call.
+    """
     for _ in range(4):
         try:
             tx = await _rpc_call(
@@ -526,17 +531,48 @@ async def fetch_tx_sol_delta(
             )
             if tx and tx.get("meta"):
                 meta = tx["meta"]
+                sol_delta = None
                 keys = ((tx.get("transaction") or {}).get("message") or {}).get("accountKeys") or []
                 for idx, k in enumerate(keys):
                     pk = k.get("pubkey") if isinstance(k, dict) else k
                     if pk == wallet_pubkey:
                         pre = (meta.get("preBalances") or [0])[idx]
                         post = (meta.get("postBalances") or [0])[idx]
-                        return (post - pre) / LAMPORTS_PER_SOL
+                        sol_delta = (post - pre) / LAMPORTS_PER_SOL
+                        break
+
+                tok_delta = None
+                if mint:
+                    pre_tok = sum(
+                        float((b.get("uiTokenAmount") or {}).get("uiAmount") or 0.0)
+                        for b in (meta.get("preTokenBalances") or [])
+                        if b.get("owner") == wallet_pubkey and b.get("mint") == mint
+                    )
+                    post_tok = sum(
+                        float((b.get("uiTokenAmount") or {}).get("uiAmount") or 0.0)
+                        for b in (meta.get("postTokenBalances") or [])
+                        if b.get("owner") == wallet_pubkey and b.get("mint") == mint
+                    )
+                    if post_tok != pre_tok:
+                        tok_delta = post_tok - pre_tok
+
+                if sol_delta is not None:
+                    return sol_delta, tok_delta
         except Exception:
             pass
         await asyncio.sleep(0.7)
-    return None
+    return None, None
+
+
+async def fetch_tx_sol_delta(
+    session: aiohttp.ClientSession,
+    rpc_url: str,
+    signature: str,
+    wallet_pubkey: str,
+) -> Optional[float]:
+    """Read actual wallet SOL change (in SOL, net of fees) from a confirmed transaction."""
+    sol_delta, _ = await fetch_tx_fill_details(session, rpc_url, signature, wallet_pubkey)
+    return sol_delta
 
 
 # ── ROUTER 1: PUMPPORTAL LOCAL TRANSACTION API ────────────────────────────────
@@ -695,9 +731,10 @@ async def buy_token_live(
 
             ok, sig, cerr = await send_and_confirm_tx(session, cfg.rpc_url, signed)
             if ok and sig:
-                sol_delta = await fetch_tx_sol_delta(session, cfg.rpc_url, sig, cfg.wallet_pubkey)
-                log.info(f"[LIVE BUY CONFIRMED] {mint[:8]}.. via {router} | SOL delta: {sol_delta if sol_delta is not None else -amount_sol:+.4f} | https://solscan.io/tx/{sig}")
-                return SwapResult(ok=True, signature=sig, router=router, sol_delta=sol_delta)
+                sol_delta, tokens_ui = await fetch_tx_fill_details(session, cfg.rpc_url, sig, cfg.wallet_pubkey, mint)
+                tok_str = f" | Tokens: {tokens_ui:,.0f}" if tokens_ui else ""
+                log.info(f"[LIVE BUY CONFIRMED] {mint[:8]}.. via {router} | SOL delta: {sol_delta if sol_delta is not None else -amount_sol:+.4f}{tok_str} | https://solscan.io/tx/{sig}")
+                return SwapResult(ok=True, signature=sig, router=router, sol_delta=sol_delta, tokens_received_ui=tokens_ui)
 
             last_err = f"{router} tx failed ({sig}): {cerr}"
             log.warning(f"[LIVE BUY] {mint[:8]}.. attempt {attempt+1} {last_err}")
