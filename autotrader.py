@@ -46,10 +46,10 @@ TIER1_SELL_AT    = 1.40          # Tier 1: Sell 50% at 1.40x (banks 0.70x princi
 TIER2_SELL_AT    = 1.75          # Tier 2: Sell 35% at 1.75x (banks +0.6125x -> 1.3125x locked + 15% remaining)
 TIER3_SELL_AT    = 2.50          # Tier 3: Sell 10% at 2.50x (banks +0.25x -> 1.5625x locked + 5% Moonbag!)
 MIN_COIN_AGE_SECS= 110           # Min token age at discovery (110s filters slot-0 dumps while keeping 159s-167s organic entries)
-MIN_DISCOVERY_MC = 18_500        # Min discovery MC at min 0 ($18.5k-$25.5k Golden Zone)
-MAX_ENTRY_MC     = 25_500        # Max discovery MC at min 0
-MIN_1MIN_MC      = 24_500        # Min 45s staircase buy MC ($24.5k floor)
-MAX_1MIN_MC      = 30_800        # Max 45s staircase buy MC ($30.8k cap: enters strictly pre-KOTH so 1.55x is below $50k wall)
+MIN_DISCOVERY_MC = 15_000        # Min discovery MC at min 0 ($15k-$23.5k Golden Zone calibrated for ~$72 SOL)
+MAX_ENTRY_MC     = 23_500        # Max discovery MC at min 0
+MIN_1MIN_MC      = 18_000        # Min 45s staircase buy MC ($18k floor)
+MAX_1MIN_MC      = 29_000        # Max 45s staircase buy MC ($29k cap: enters strictly below ~$33k graduation wall)
 KOTH_TRAP_LOW    = 30_800        # Lower bound of Pump.fun King-of-the-Hill dump wall ($30.8k-$33.8k)
 KOTH_TRAP_HIGH   = 33_800        # Upper bound of KOTH dump wall
 STOP_LOSS_AT     = 0.58          # Structural stop loss at 0.58x (avoids 0.60x-0.75x first-pullback shakeouts on 10x-48x runners)
@@ -309,9 +309,9 @@ async def check_rug_risk(mint: str, expected_mc: float = 0.0) -> tuple[bool, str
         if is_pump and amounts[0] > 1_000_000_000:
             return True, f"Counterfeit pump supply ({amounts[0]/1e6:.0f}M > 1B)"
 
-        # Stale DexScreener cache blocker: a live Pump.fun coin >= $18.5k MC mathematically has <650M in curve.
+        # Stale DexScreener cache blocker: a live Pump.fun coin >= $15k MC mathematically has <650M in curve.
         # If >780M tokens are back in amounts[0], the coin has ALREADY rugged on-chain while DexScreener lags!
-        if is_pump and expected_mc >= 18_500 and amounts[0] > 780_000_000:
+        if is_pump and expected_mc >= 15_000 and amounts[0] > 780_000_000:
             return True, f"Already rugged on-chain / stale DexScreener cache (curve holds {amounts[0]/1e6:.1f}M)"
             
         # Non-curve holders (excluding the liquidity pool / curve at index 0)
@@ -746,10 +746,10 @@ async def on_new_coin(
     hype_reason: str = "",
 ):
     """
-    Two-mode breakout confirmation:
-      - Normal V5 coins: >=110s age, $18.5k-$25.5k discovery, 0s->20s->45s staircase, $24.5k-$30.8k buy window.
+    Two-mode breakout confirmation (calibrated for ~$72 SOL Pump.fun curve):
+      - Normal Staircase: >=110s age, $15k-$23.5k discovery, 0s->20s->45s staircase, $18k-$29k buy window.
       - Breaking News / Live Meta-Cluster Leaders (is_breaking_hype=True):
-        >=35s age, $15.0k-$25.5k discovery, fast 0s->12s->25s staircase, $18.0k-$32.0k buy window.
+        >=35s age, $12.5k-$23.5k discovery, fast 0s->12s->25s staircase, $14.5k-$29k buy window.
     """
     own_session = session is None
     if own_session:
@@ -757,15 +757,15 @@ async def on_new_coin(
         session = aiohttp.ClientSession(connector=connector)
 
     min_age    = 35 if is_breaking_hype else MIN_COIN_AGE_SECS
-    min_disc   = 15_000 if is_breaking_hype else MIN_DISCOVERY_MC
+    min_disc   = 12_500 if is_breaking_hype else MIN_DISCOVERY_MC
     max_disc   = MAX_ENTRY_MC
     s1_secs    = 12 if is_breaking_hype else 20
     s2_secs    = 13 if is_breaking_hype else 25
     s1_mult    = 1.08 if is_breaking_hype else 1.10
     min_mult   = 1.12 if is_breaking_hype else MIN_1MIN_MULT
     max_mult   = 1.75 if is_breaking_hype else MAX_1MIN_MULT
-    min_buy_mc = 18_000 if is_breaking_hype else MIN_1MIN_MC
-    max_buy_mc = 32_000 if is_breaking_hype else MAX_1MIN_MC
+    min_buy_mc = 14_500 if is_breaking_hype else MIN_1MIN_MC
+    max_buy_mc = 29_000 if is_breaking_hype else MAX_1MIN_MC
 
     try:
         if pair_created_at is not None:

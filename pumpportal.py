@@ -30,15 +30,15 @@ PUMPPORTAL_WS_URL = "wss://pumpportal.fun/api/data"
 PUMPFUN_PROGRAM   = Pubkey.from_string("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P")
 WSOL_MINT         = "So11111111111111111111111111111111111111112"
 
-# Incubator bounds
+# Incubator bounds (calibrated for ~$72 SOL where Pump.fun graduates around ~$33k-$35k)
 MIN_INCUBATE_SECS     = 110     # Normal tokens: 110s incubation + 45s staircase
 FAST_TRACK_AGE_SECS   = 35      # Breaking news / viral meta leaders: fast-track at 35s (skips 110s delay!)
-FAST_TRACK_MIN_MC_USD = 15_000.0
+FAST_TRACK_MIN_MC_USD = 12_500.0
 MAX_INCUBATE_SECS     = 900     # Evict tokens that haven't reached target MC within 15 minutes
 DEAD_FLOOR_SECS       = 160     # After 160s, evict dead tokens still sitting < $4.5k floor
 DEAD_FLOOR_USD        = 4_500.0
-TARGET_MIN_MC_USD     = 18_500.0
-TARGET_MAX_MC_USD     = 26_000.0
+TARGET_MIN_MC_USD     = 15_000.0
+TARGET_MAX_MC_USD     = 23_500.0
 MAX_INIT_DEV_BUY      = 80_000_000.0  # Instant t=0 discard if creator sniped >8% in creation tx
 MAX_WATCHLIST         = 800
 SCAN_INTERVAL_SECS    = 6       # 1 batch RPC call every 6s keeps Helius usage well within free tier

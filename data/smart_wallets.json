@@ -15,10 +15,20 @@
     "label": "SW-DuCHeS",
     "winners": 2,
     "txs_per_hr": 8.44,
-    "sol_balance": 9.41,
+    "sol_balance": 19.4,
     "coins": [
       "GohBomb",
       "HYPE"
+    ]
+  },
+  {
+    "wallet": "Hnnw2hAgPgGiFKouRWvM3fSk3HnYgRv4Xq1PjUEBEuWM",
+    "label": "SW-Gm5",
+    "winners": 3,
+    "txs_per_hr": 0.4,
+    "sol_balance": 42.3,
+    "coins": [
+      "Audited Nov 29 (medMC $12.3k, 60% WR, +2.28 SOL)"
     ]
   }
 ]
