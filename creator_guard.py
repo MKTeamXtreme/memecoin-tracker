@@ -15,7 +15,10 @@ from typing import Dict, List, Optional, Set, Tuple
 
 import aiohttp
 from solders.pubkey import Pubkey
-from database import get_connection
+from database import get_connection, run_db
+from runtime import get_http_session, get_logger
+
+log = get_logger("CreatorGuard")
 
 PUMPFUN_PROGRAM = Pubkey.from_string("6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P")
 
@@ -64,6 +67,7 @@ def init_creator_db():
                 last_seen   REAL NOT NULL
             )
         """)
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_bad_deployers_role ON bad_deployers(role)")
         conn.commit()
     finally:
         conn.close()
@@ -266,35 +270,34 @@ async def check_creator_risk(session: aiohttp.ClientSession, mint: str, rpc_url:
     if launches_24h >= REPEAT_DEPLOY_LIMIT:
         return True, f"Serial deployer {creator[:8]}.. launched {launches_24h} tokens in 24h"
 
-    # 2. Persistent creator rug blacklist
-    bad_c = _lookup_bad_deployer(creator)
+    # 2. Persistent creator rug blacklist (non-blocking thread offload)
+    bad_c = await run_db(_lookup_bad_deployer, creator)
     if bad_c and bad_c["rug_count"] >= 1:
         return True, f"Blacklisted rugger creator {creator[:8]}.. ({bad_c['rug_count']} prior rug(s))"
 
     # 3. Parent-funder blacklist (catches burner-rotating serial ruggers!)
     funder = await find_parent_funder(session, creator, rpc_url)
     if funder:
-        bad_f = _lookup_bad_deployer(funder)
+        bad_f = await run_db(_lookup_bad_deployer, funder)
         if bad_f and bad_f["rug_count"] >= FUNDER_RUG_LIMIT:
             return True, f"Burner funded by serial rugger parent {funder[:8]}.. ({bad_f['rug_count']} prior rugs)"
 
     return False, f"Creator {creator[:8]}.. clean"
 
 
-async def record_rugged_coin(mint: str, rpc_url: str):
+async def record_rugged_coin(mint: str, rpc_url: str, session: Optional[aiohttp.ClientSession] = None):
     """Auto-learn from any instant rug: blacklist the creator & increment its non-CEX parent funder."""
     try:
-        connector = aiohttp.TCPConnector(ssl=False)
-        async with aiohttp.ClientSession(connector=connector) as session:
-            creator = await resolve_pump_creator(session, mint, rpc_url)
-            if not creator:
-                return
-            _upsert_bad_deployer(creator, "creator", mint)
-            funder = await find_parent_funder(session, creator, rpc_url)
-            if funder:
-                _upsert_bad_deployer(funder, "funder", mint)
-                print(f"[CreatorGuard] BLACKLISTED rugger creator {creator[:8]}.. & logged parent funder {funder[:8]}..")
-            else:
-                print(f"[CreatorGuard] BLACKLISTED rugger creator {creator[:8]}..")
+        sess = session or get_http_session()
+        creator = await resolve_pump_creator(sess, mint, rpc_url)
+        if not creator:
+            return
+        await run_db(_upsert_bad_deployer, creator, "creator", mint)
+        funder = await find_parent_funder(sess, creator, rpc_url)
+        if funder:
+            await run_db(_upsert_bad_deployer, funder, "funder", mint)
+            log.info(f"BLACKLISTED rugger creator {creator[:8]}.. & logged parent funder {funder[:8]}..")
+        else:
+            log.info(f"BLACKLISTED rugger creator {creator[:8]}..")
     except Exception as e:
-        print(f"[CreatorGuard] record_rugged_coin error: {e}")
+        log.error(f"record_rugged_coin error: {e}")

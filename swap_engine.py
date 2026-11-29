@@ -29,18 +29,25 @@ import struct
 import time
 from dataclasses import dataclass
 from typing import Optional, Tuple, List
-from urllib.parse import parse_qs, urlparse
 
 import aiohttp
 
-log = logging.getLogger("swap_engine")
+from runtime import (
+    get_helius_sender_region,
+    get_helius_sender_urls,
+    get_http_session,
+    get_logger,
+    get_rpc_url,
+    load_dotenv_file,
+)
+
+log = get_logger("swap_engine")
 
 # ── ENDPOINTS & PROGRAM CONSTANTS ─────────────────────────────────────────────
 PUMPPORTAL_LOCAL_URL = "https://pumpportal.fun/api/trade-local"
-JUPITER_QUOTE_V1     = "https://api.jup.ag/swap/v1/quote"
-JUPITER_SWAP_V1      = "https://api.jup.ag/swap/v1/swap"
+JUPITER_API_BASE     = "https://api.jup.ag/swap/v1"
+JUPITER_LITE_BASE    = "https://lite-api.jup.ag/swap/v1"
 PUBLIC_SOLANA_RPC    = "https://api.mainnet-beta.solana.com"
-HELIUS_SENDER_BASE   = "https://sender.helius-rpc.com/fast"
 
 SOL_MINT             = "So11111111111111111111111111111111111111112"
 SYSTEM_PROGRAM_ID    = "11111111111111111111111111111111"
@@ -66,13 +73,18 @@ HELIUS_SWQOS_TIP_LAMPORTS = 10_000   # 0.00001 SOL (~$0.0007) -> unlocks staked 
 MAX_TRADE_SOL_HARD_CAP = 0.50
 LAMPORTS_PER_SOL       = 1_000_000_000
 
+# Short-lived confirmed blockhash cache (Solana blockhashes stay valid ~60-90s; 15s TTL saves RPC hops)
+_cached_blockhash: str = ""
+_cached_blockhash_ts: float = 0.0
+BLOCKHASH_CACHE_TTL_S = 15.0
+
 
 @dataclass
 class SwapConfig:
     live_mode: bool              = False
     private_key_b58: str         = ""
     wallet_pubkey: str           = ""
-    rpc_url: str                 = "https://mainnet.helius-rpc.com/?api-key=87eeee41-3eb7-499f-9fad-0c242d9be5bf"
+    rpc_url: str                 = ""
     jupiter_api_key: str         = ""
     live_trade_sol: float        = 0.10
     live_max_open_trades: int    = 2
@@ -84,7 +96,8 @@ class SwapConfig:
     emergency_slippage_pct: float = 25.0
     priority_fee_sol: float      = 0.0004
     emergency_priority_sol: float = 0.0008
-    router_mode: str             = "auto"   # "auto" (PumpPortal->Jupiter), "pumpportal", "jupiter"
+    router_mode: str             = "auto"   # "auto" (PumpPortal on curve, Jupiter 0%-fee on graduated), "pumpportal", "jupiter"
+    sender_region: str           = "lon"    # Closest Helius Sender SWQoS region (lon, ams, fra, ewr, slc, sg, tyo, global)
 
 
 @dataclass
@@ -96,28 +109,6 @@ class SwapResult:
     tokens_sold_raw: int = 0
     tokens_received_ui: Optional[float] = None  # Actual tokens received on a confirmed buy (for exact fill MC!)
     error: str = ""
-
-
-# ── ZERO-DEPENDENCY .ENV LOADER ───────────────────────────────────────────────
-def load_dotenv_file(env_path: Optional[str] = None) -> None:
-    """Load KEY=VALUE pairs from .env into os.environ without overwriting existing env vars."""
-    if env_path is None:
-        env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
-    if not os.path.exists(env_path):
-        return
-    try:
-        with open(env_path, "r", encoding="utf-8") as f:
-            for raw_line in f:
-                line = raw_line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, val = line.split("=", 1)
-                key = key.strip()
-                val = val.strip().strip('"').strip("'")
-                if key and key not in os.environ:
-                    os.environ[key] = val
-    except Exception as e:
-        log.error(f"Failed to read {env_path}: {e}")
 
 
 def derive_pubkey(private_key_b58: str) -> str:
@@ -143,7 +134,7 @@ def load_swap_config(default_rpc: str = "") -> SwapConfig:
         except ValueError:
             return default
 
-    rpc = os.getenv("SOLANA_RPC_URL", "").strip() or default_rpc or SwapConfig.rpc_url
+    rpc = os.getenv("SOLANA_RPC_URL", "").strip() or default_rpc or get_rpc_url()
     priv = os.getenv("WALLET_PRIVATE_KEY", "").strip()
     pub = ""
     if priv:
@@ -179,20 +170,14 @@ def load_swap_config(default_rpc: str = "") -> SwapConfig:
         priority_fee_sol=min(0.01, max(0.00005, _f("PRIORITY_FEE_SOL", 0.0004))),
         emergency_priority_sol=min(0.02, max(0.0001, _f("EMERGENCY_PRIORITY_SOL", 0.0008))),
         router_mode=os.getenv("SWAP_ROUTER", "auto").strip().lower(),
+        sender_region=get_helius_sender_region(),
     )
 
 
-# ── HELIUS SENDER URL + LOCAL VERSIONED TX TIP INJECTION & SIGNING ───────────
-def _helius_sender_url(rpc_url: str) -> str:
-    """Build Helius Sender SWQoS URL (zero API credits, staked validator routing)."""
-    try:
-        qs = parse_qs(urlparse(rpc_url).query)
-        api_key = (qs.get("api-key") or [""])[0].strip()
-        if api_key:
-            return f"{HELIUS_SENDER_BASE}?swqos_only=true&api-key={api_key}"
-    except Exception:
-        pass
-    return f"{HELIUS_SENDER_BASE}?swqos_only=true"
+# ── HELIUS SENDER URLS + LOCAL VERSIONED TX TIP INJECTION & SIGNING ──────────
+def _helius_sender_endpoints(rpc_url: str, region: Optional[str] = None) -> List[Tuple[str, str]]:
+    """Return ordered (label, url) Helius Sender SWQoS endpoints: closest regional HTTP + global HTTPS."""
+    return get_helius_sender_urls(rpc_url=rpc_url, region=region)
 
 
 def _inject_tip_into_v0_message(msg, payer_idx: int, tip_pubkey_str: str, tip_lamports: int):
@@ -423,17 +408,38 @@ async def _broadcast_once(
     return sig, accepted, errors
 
 
+async def get_cached_blockhash(
+    session: aiohttp.ClientSession,
+    rpc_url: str,
+    force_refresh: bool = False,
+) -> Optional[str]:
+    """Return a fresh confirmed blockhash (cached for 15s to save RPC hops on ATA closes)."""
+    global _cached_blockhash, _cached_blockhash_ts
+    now = time.time()
+    if not force_refresh and _cached_blockhash and (now - _cached_blockhash_ts) < BLOCKHASH_CACHE_TTL_S:
+        return _cached_blockhash
+    bh_res = await _rpc_call(session, rpc_url, "getLatestBlockhash", [{"commitment": "confirmed"}])
+    bh_str = ((bh_res or {}).get("value") or {}).get("blockhash")
+    if bh_str:
+        _cached_blockhash = bh_str
+        _cached_blockhash_ts = now
+        return bh_str
+    return None
+
+
 async def send_and_confirm_tx(
     session: aiohttp.ClientSession,
     rpc_url: str,
     signed_tx_bytes: bytes,
     confirm_timeout_s: float = 16.0,
+    sender_region: Optional[str] = None,
 ) -> Tuple[bool, Optional[str], str]:
     """
-    Broadcast signed transaction in parallel via Helius Sender SWQoS (staked validator path)
-    + Helius RPC + Solana Mainnet RPC, rebroadcasting every ~1.6s until confirmed.
-    Runs a quick simulation check at ~5.5s if unconfirmed so fatal errors (e.g. BondingCurveComplete
-    or SlippageExceeded) fail over immediately instead of waiting out the full timeout.
+    Broadcast signed transaction in parallel via:
+      - Closest Regional Helius Sender SWQoS HTTP endpoint (zero TLS overhead, e.g. lon-sender)
+      - Global Helius Sender SWQoS HTTPS fallback
+      - Helius RPC + Solana Mainnet RPC
+    Rebroadcasts every ~1.6s until confirmed, with fast 5.5s simulation failover.
     """
     from solders.transaction import VersionedTransaction
 
@@ -443,9 +449,8 @@ async def send_and_confirm_tx(
     except Exception:
         local_sig = None
 
-    sender_url = _helius_sender_url(rpc_url)
-    endpoints = [
-        ("HeliusSender-SWQoS", sender_url),
+    sender_eps = _helius_sender_endpoints(rpc_url, region=sender_region)
+    endpoints = sender_eps + [
         ("HeliusRPC", rpc_url),
         ("SolanaPublic", PUBLIC_SOLANA_RPC),
     ]
@@ -459,6 +464,7 @@ async def send_and_confirm_tx(
     deadline = start + confirm_timeout_s
     tick = 0
     sim_checked = False
+    rebroadcast_eps = sender_eps + [("HeliusRPC", rpc_url)]
 
     while time.time() < deadline:
         await asyncio.sleep(0.8)
@@ -502,9 +508,9 @@ async def send_and_confirm_tx(
             except Exception:
                 pass
 
-        # 3. Rebroadcast every ~1.6s through Helius Sender SWQoS + Helius RPC
+        # 3. Rebroadcast every ~1.6s through Regional/Global Helius Sender SWQoS + Helius RPC
         if tick % 2 == 0:
-            await _broadcast_once(session, endpoints[:2], b64_tx)
+            await _broadcast_once(session, rebroadcast_eps, b64_tx)
 
     return False, sig, f"Confirmation timed out after {confirm_timeout_s:.0f}s"
 
@@ -614,7 +620,7 @@ async def _build_pumpportal_tx(
         return None, f"PumpPortal request error: {e}"
 
 
-# ── ROUTER 2: JUPITER SWAP API V1 ─────────────────────────────────────────────
+# ── ROUTER 2: JUPITER SWAP API V1 (0% platform fee; auto-selects api.jup.ag vs keyless lite-api) ──
 async def _build_jupiter_tx(
     session: aiohttp.ClientSession,
     wallet_pubkey: str,
@@ -625,13 +631,14 @@ async def _build_jupiter_tx(
     priority_fee_sol: float,
     jupiter_api_key: str = "",
 ) -> Tuple[Optional[bytes], str]:
+    base = JUPITER_API_BASE if jupiter_api_key else JUPITER_LITE_BASE
     headers = {"Accept": "application/json"}
     if jupiter_api_key:
         headers["x-api-key"] = jupiter_api_key
 
     try:
         async with session.get(
-            JUPITER_QUOTE_V1,
+            f"{base}/quote",
             headers=headers,
             params={
                 "inputMint":   input_mint,
@@ -648,7 +655,7 @@ async def _build_jupiter_tx(
 
         priority_lamports = max(10_000, int(priority_fee_sol * LAMPORTS_PER_SOL))
         async with session.post(
-            JUPITER_SWAP_V1,
+            f"{base}/swap",
             headers=headers,
             json={
                 "quoteResponse":         quote,
@@ -729,7 +736,7 @@ async def buy_token_live(
                 log.error(f"[LIVE BUY] {last_err}")
                 return SwapResult(ok=False, error=last_err)
 
-            ok, sig, cerr = await send_and_confirm_tx(session, cfg.rpc_url, signed)
+            ok, sig, cerr = await send_and_confirm_tx(session, cfg.rpc_url, signed, sender_region=cfg.sender_region)
             if ok and sig:
                 sol_delta, tokens_ui = await fetch_tx_fill_details(session, cfg.rpc_url, sig, cfg.wallet_pubkey, mint)
                 tok_str = f" | Tokens: {tokens_ui:,.0f}" if tokens_ui else ""
@@ -812,7 +819,7 @@ async def sell_token_live(
                 log.error(f"[LIVE SELL] {last_err}")
                 return SwapResult(ok=False, error=last_err)
 
-            ok, sig, cerr = await send_and_confirm_tx(session, cfg.rpc_url, signed)
+            ok, sig, cerr = await send_and_confirm_tx(session, cfg.rpc_url, signed, sender_region=cfg.sender_region)
             if ok and sig:
                 sol_delta = await fetch_tx_sol_delta(session, cfg.rpc_url, sig, cfg.wallet_pubkey)
                 log.info(
@@ -840,8 +847,16 @@ def _router_order(router_mode: str, mint: str) -> List[str]:
         return ["pumpportal"]
     if router_mode == "jupiter":
         return ["jupiter"]
-    # Auto: PumpPortal primary for Pump.fun mints (instant bonding-curve + PumpSwap support), Jupiter fallback
-    if mint.endswith("pump"):
+    # Auto:
+    #   - Active Pump.fun bonding curves -> PumpPortal first (zero indexing delay), Jupiter fallback.
+    #   - Graduated PumpSwap/Raydium & non-pump tokens -> Jupiter v1 first (0% platform fee vs 0.5% PumpPortal -> saves ~1% RT!), PumpPortal fallback.
+    is_graduated = False
+    try:
+        from pumpportal import is_graduated_mint
+        is_graduated = is_graduated_mint(mint)
+    except Exception:
+        pass
+    if mint.endswith("pump") and not is_graduated:
         return ["pumpportal", "jupiter"]
     return ["jupiter", "pumpportal"]
 
@@ -914,12 +929,13 @@ async def reclaim_empty_ata(
         if a["raw_amount"] != 0:
             continue
         try:
-            bh_res = await _rpc_call(session, cfg.rpc_url, "getLatestBlockhash", [{"commitment": "confirmed"}])
-            bh_str = ((bh_res or {}).get("value") or {}).get("blockhash")
+            bh_str = await get_cached_blockhash(session, cfg.rpc_url)
             if not bh_str:
                 continue
             signed = build_close_ata_tx_bytes(a["pubkey"], a["program_id"], bh_str, cfg.private_key_b58)
-            ok, sig, err = await send_and_confirm_tx(session, cfg.rpc_url, signed, confirm_timeout_s=20.0)
+            ok, sig, err = await send_and_confirm_tx(
+                session, cfg.rpc_url, signed, confirm_timeout_s=20.0, sender_region=cfg.sender_region
+            )
             if ok:
                 reclaimed += 1
                 log.info(f"[ATA RECLAIMED] +0.00204 SOL rent recovered for {mint[:8]}.. | https://solscan.io/tx/{sig}")
@@ -931,12 +947,11 @@ async def reclaim_empty_ata(
 
 
 async def _safe_reclaim_mint(cfg: SwapConfig, mint: str) -> None:
-    """Background helper to reclaim ATA rent 2s after a confirmed 100% sell."""
+    """Background helper to reclaim ATA rent 2s after a confirmed 100% sell (uses shared HTTP pool)."""
     await asyncio.sleep(2.0)
-    connector = aiohttp.TCPConnector(ssl=False)
     try:
-        async with aiohttp.ClientSession(connector=connector) as session:
-            await reclaim_empty_ata(session, cfg, mint)
+        session = get_http_session()
+        await reclaim_empty_ata(session, cfg, mint)
     except Exception as e:
         log.warning(f"[ATA RECLAIM] Background task error for {mint[:8]}..: {e}")
 
@@ -946,7 +961,7 @@ async def _cli_main(reclaim_all: bool = False):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [SWAP] %(message)s", datefmt="%H:%M:%S")
     cfg = load_swap_config()
     print(f"Live mode enabled : {cfg.live_mode} (APEX_LIVE_MODE)")
-    print(f"Router mode       : {cfg.router_mode}")
+    print(f"Router mode       : {cfg.router_mode} | Helius Sender region: {cfg.sender_region.upper()}")
     print(f"Trade size (live) : {cfg.live_trade_sol:.4f} SOL (hard cap {MAX_TRADE_SOL_HARD_CAP} SOL)")
     print(f"Max open trades   : {cfg.live_max_open_trades} | Smoke-test cap: {cfg.live_smoke_max_trades or 'unlimited'}")
     print(f"Min gas reserve   : {cfg.min_wallet_reserve_sol:.4f} SOL")
@@ -955,8 +970,8 @@ async def _cli_main(reclaim_all: bool = False):
         print("Wallet            : NOT CONFIGURED (add WALLET_PRIVATE_KEY to .env when ready for live trading)")
         return
     print(f"Wallet pubkey     : {cfg.wallet_pubkey}")
-    connector = aiohttp.TCPConnector(ssl=False)
-    async with aiohttp.ClientSession(connector=connector) as session:
+    session = get_http_session()
+    try:
         bal = await get_sol_balance(session, cfg.rpc_url, cfg.wallet_pubkey)
         empty = await get_all_empty_token_accounts(session, cfg.rpc_url, cfg.wallet_pubkey)
         print(f"SOL balance       : {bal:.5f} SOL")
@@ -964,16 +979,22 @@ async def _cli_main(reclaim_all: bool = False):
         if reclaim_all and empty:
             closed = 0
             for a in empty:
-                bh_res = await _rpc_call(session, cfg.rpc_url, "getLatestBlockhash", [{"commitment": "confirmed"}])
-                bh_str = ((bh_res or {}).get("value") or {}).get("blockhash")
+                bh_str = await get_cached_blockhash(session, cfg.rpc_url)
+                if not bh_str:
+                    continue
                 signed = build_close_ata_tx_bytes(a["pubkey"], a["program_id"], bh_str, cfg.private_key_b58)
-                ok, sig, err = await send_and_confirm_tx(session, cfg.rpc_url, signed, confirm_timeout_s=20.0)
+                ok, sig, err = await send_and_confirm_tx(
+                    session, cfg.rpc_url, signed, confirm_timeout_s=20.0, sender_region=cfg.sender_region
+                )
                 if ok:
                     closed += 1
                     print(f"  Reclaimed {a['pubkey']} ({a['mint'][:8]}..) -> {sig}")
                 else:
                     print(f"  Failed {a['pubkey']}: {err}")
             print(f"Total reclaimed: {closed}/{len(empty)} accounts (~{closed*0.002039:.5f} SOL)")
+    finally:
+        from runtime import close_http_session
+        await close_http_session()
 
 
 if __name__ == "__main__":

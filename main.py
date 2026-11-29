@@ -1,25 +1,21 @@
 """
-main.py — FastAPI backend for the Solana Memecoin Trial Run Tracker.
+main.py — FastAPI backend for the APEX Solana Memecoin Tracker & AutoTrader.
 
-Coin Discovery:
-  - Rotates through 8 DexScreener search queries to continuously surface
-    new low-cap Solana memecoins (no auth required, server-accessible).
-  - Also polls the DexScreener token-profiles endpoint every 3rd cycle
-    to catch truly brand-new listings.
-
-Outcome Tracking:
-  - Every 5 minutes: records market cap snapshots at 5min, 15min, 1hr, 24hr.
-
-Frontend:
-  - WebSocket pushes live coin alerts and stat updates to the browser.
+Optimizations:
+  - Single shared keep-alive HTTP connection pool (`runtime.get_http_session()`).
+  - Batched DexScreener token-profiles & boosts polling (30 mints per 1 HTTP call vs 40 individual calls).
+  - Non-blocking SQLite offload (`run_db`) on ALL API routes, WebSocket boot, and DB writes.
+  - Bounded in-memory `seen_mints` cache so long-running server memory stays flat.
+  - Exposes live `sol_price_usd` & `wallet_health` inside `/api/stats`.
 """
 import asyncio
+from collections import OrderedDict
+from contextlib import asynccontextmanager
 import json
 import os
 import sys
 import time
-from contextlib import asynccontextmanager
-from typing import Set, List, Dict
+from typing import Dict, List, Set
 
 import aiohttp
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -28,24 +24,53 @@ from fastapi.staticfiles import StaticFiles
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from database import init_db, save_coin, get_recent_coins, get_stats, get_biggest_winners
-from paper import init_paper_db, open_paper_trade, get_paper_stats, get_recent_paper_trades
-from autotrader import on_new_coin, monitor_loop, PAPER_MODE, TRADE_AMOUNT_SOL, SOLANA_RPC, SWAP_CFG, check_rug_risk
+from runtime import (
+    alerts_configured,
+    close_http_session,
+    get_http_session,
+    get_logger,
+    setup_logging,
+)
+from database import (
+    get_biggest_winners,
+    get_recent_coins,
+    get_stats,
+    init_db,
+    run_db,
+    save_coin,
+)
+from paper import (
+    get_paper_stats,
+    get_recent_paper_trades,
+    init_paper_db,
+)
+from autotrader import (
+    PAPER_MODE,
+    SOLANA_RPC,
+    SWAP_CFG,
+    TRADE_AMOUNT_SOL,
+    check_rug_risk,
+    monitor_loop,
+    on_new_coin,
+)
 from pumpportal import (
-    run_pumpportal_feed,
     IncubatedToken,
+    get_cached_sol_price_usd,
     is_duplicate_copycat,
-    register_surfaced_leader,
     match_meta_cluster,
+    register_surfaced_leader,
+    run_pumpportal_feed,
 )
 from scorer import score_coin
 from tracker import run_outcome_update
-from news import refresh_trends, run_news_ws_loop, match_breaking_catalyst, _trending_symbols, _news_keywords
+from news import match_breaking_catalyst, refresh_trends, run_news_ws_loop
 from creator_guard import init_creator_db
-from whale_tracker import monitor_whale
+from whale_tracker import get_wallet_health_summary, monitor_whale
+
+setup_logging()
+log = get_logger("Main")
 
 # ── Constants ─────────────────────────────────────────────────────────────────
-# Rotate through these queries to keep finding fresh low-cap Solana tokens
 SEARCH_QUERIES = [
     "https://api.dexscreener.com/latest/dex/search?q=pump%20sol",
     "https://api.dexscreener.com/latest/dex/search?q=solana%20new",
@@ -62,36 +87,54 @@ SEARCH_QUERIES = [
 ]
 
 DEXSCREENER_PROFILES  = "https://api.dexscreener.com/token-profiles/latest/v1"
-DEXSCREENER_BOOSTS     = "https://api.dexscreener.com/token-boosts/latest/v1"
+DEXSCREENER_BOOSTS    = "https://api.dexscreener.com/token-boosts/latest/v1"
 DEXSCREENER_PAIRS_URL = "https://api.dexscreener.com/latest/dex/tokens/{}"
-
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (compatible; memecoin-tracker/1.0)",
-    "Accept": "application/json",
-}
+DEX_BATCH_SIZE        = 30
 
 MIN_SCORE        = 35
-MIN_TRADE_SCORE  = 80     # Coins with score >= 80 enter 1-minute momentum evaluation
-POLL_INTERVAL    = 5      # seconds between polls (reduced from 15 for faster detection)
-TRACK_INTERVAL   = 60     # seconds between outcome updates
+MIN_TRADE_SCORE  = 80
+POLL_INTERVAL    = 5      # seconds between discovery polls
+TRACK_INTERVAL   = 60     # seconds between due-only outcome checks
+MAX_SEEN_MINTS   = 25_000 # bounded RAM footprint over months of uptime
 
-# Only surface coins in this MC range
-MC_MIN  = 10_000          # raised from $2k — sub-$10k coins showed 0 wins in trial data
+# Only surface coins in this MC range (MC_MIN scales dynamically with SOL price too)
+MC_MIN  = 10_000
 MC_MAX  = 1_000_000
-LIQ_MIN = 2_500           # Minimum $2.5k liquidity to reject drained/ghost pools
+LIQ_MIN = 2_500
 
 FRONTEND_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontend")
 
+
+class BoundedMintSet(set):
+    """Set-compatible bounded cache that evicts oldest entries past `max_size`."""
+
+    def __init__(self, max_size: int = MAX_SEEN_MINTS):
+        super().__init__()
+        self._order: OrderedDict[str, None] = OrderedDict()
+        self._max_size = max_size
+
+    def add(self, mint: str) -> None:
+        if mint in self._order:
+            return
+        super().add(mint)
+        self._order[mint] = None
+        while len(self._order) > self._max_size:
+            oldest, _ = self._order.popitem(last=False)
+            super().discard(oldest)
+
+
 # ── State ─────────────────────────────────────────────────────────────────────
-seen_mints: Set[str]      = set()
+seen_mints: Set[str]       = BoundedMintSet(MAX_SEEN_MINTS)
 ws_clients: Set[WebSocket] = set()
 search_idx: int            = 0
 
 
 # ── WebSocket broadcast ────────────────────────────────────────────────────────
 async def broadcast(payload: dict):
+    if not ws_clients:
+        return
     dead = set()
-    msg  = json.dumps(payload)
+    msg = json.dumps(payload)
     for ws in list(ws_clients):
         try:
             await ws.send_text(msg)
@@ -102,13 +145,13 @@ async def broadcast(payload: dict):
 
 # ── Normalize DexScreener pair into scorer-compatible shape ───────────────────
 def pair_to_raw(pair: dict) -> dict:
-    info    = pair.get("info") or {}
-    socials = {s.get("type", "").lower(): s.get("url", "") for s in (info.get("socials") or [])}
-    websites= [w.get("url", "") for w in (info.get("websites") or [])]
+    info     = pair.get("info") or {}
+    socials  = {s.get("type", "").lower(): s.get("url", "") for s in (info.get("socials") or [])}
+    websites = [w.get("url", "") for w in (info.get("websites") or [])]
     return {
-        "mint":            pair.get("baseToken", {}).get("address", ""),
-        "name":            pair.get("baseToken", {}).get("name", "Unknown"),
-        "symbol":          pair.get("baseToken", {}).get("symbol", "???"),
+        "mint":            (pair.get("baseToken") or {}).get("address", ""),
+        "name":            (pair.get("baseToken") or {}).get("name", "Unknown"),
+        "symbol":          (pair.get("baseToken") or {}).get("symbol", "???"),
         "image_uri":       info.get("imageUrl", ""),
         "description":     "",
         "twitter":         socials.get("twitter", ""),
@@ -123,8 +166,11 @@ def pair_to_raw(pair: dict) -> dict:
 
 
 # ── Process a batch of DexScreener pairs ──────────────────────────────────────
-async def process_pairs(pairs: List[dict]) -> List[dict]:
+async def process_pairs(pairs: List[dict], session: aiohttp.ClientSession) -> List[dict]:
     new_found = []
+    sol_usd = get_cached_sol_price_usd()
+    dyn_mc_min = min(MC_MIN, 130.0 * sol_usd)  # allows sub-$10k discovery if SOL drops <$76
+
     for pair in pairs:
         if pair.get("chainId") != "solana":
             continue
@@ -134,18 +180,15 @@ async def process_pairs(pairs: List[dict]) -> List[dict]:
             continue
 
         mc = float(pair.get("marketCap") or pair.get("fdv") or 0)
-        if mc < MC_MIN or mc > MC_MAX:
+        if mc < dyn_mc_min or mc > MC_MAX:
             continue
 
-        # Liquidity check: only enforce on external AMM pools (Meteora/Raydium) where devs create empty ghost pools.
-        # Pump.fun bonding curve tokens have protocol-backed liquidity and report liquidity: null on DexScreener.
         is_pumpfun = pair.get("dexId") == "pumpfun" or mint.endswith("pump")
         if not is_pumpfun:
             liq = float((pair.get("liquidity") or {}).get("usd") or 0)
             if liq < LIQ_MIN:
                 continue
 
-        # Only tokens created in the last 24 hours
         created_ms = pair.get("pairCreatedAt")
         if created_ms:
             age_h = (time.time() * 1000 - created_ms) / 3_600_000
@@ -153,24 +196,26 @@ async def process_pairs(pairs: List[dict]) -> List[dict]:
                 continue
 
         seen_mints.add(mint)
-        raw   = pair_to_raw(pair)
-        score, breakdown = score_coin(raw)
+        raw = pair_to_raw(pair)
+        score, breakdown = score_coin(raw, sol_usd=sol_usd)
 
-        # Catch fake volume and sniper bundles early
-        vol = pair.get("volume", {}).get("h24", 0)
-        txns = pair.get("txns", {}).get("h24", {})
-        total_txns = txns.get("buys", 0) + txns.get("sells", 0)
-        
+        # Cheap local wash-trade check BEFORE calling Helius RPC
+        vol = (pair.get("volume") or {}).get("h24", 0) or 0
+        txns = (pair.get("txns") or {}).get("h24") or {}
+        total_txns = int(txns.get("buys") or 0) + int(txns.get("sells") or 0)
+
         if score >= 70 and total_txns > 0:
             avg_trade = vol / total_txns
-            # If the average trade size is massive (>$1500), it's a dev bundling or wash trading
             if avg_trade > 1500:
                 score -= 100
                 breakdown["flags"].append(f"WASH TRADING / BUNDLE DETECTED: Avg trade ${avg_trade:.0f}")
 
-        # Block coins that already show sniper/bundle concentration or stale-cache post-rug curve at discovery
+        if score < MIN_SCORE:
+            continue
+
+        # Only call Helius check_rug_risk for high-scoring candidates that survived wash-trade filter
         if score >= 70:
-            is_rug, rug_msg = await check_rug_risk(mint, expected_mc=mc)
+            is_rug, rug_msg = await check_rug_risk(mint, expected_mc=mc, session=session)
             if is_rug:
                 score = max(0, score - 50)
                 breakdown["flags"].append(f"BUNDLE RISK BLOCKED (-50 pts): {rug_msg}")
@@ -198,7 +243,7 @@ async def process_pairs(pairs: List[dict]) -> List[dict]:
             "score_breakdown": breakdown,
         }
 
-        if save_coin(record):
+        if await run_db(save_coin, record):
             new_found.append(record)
             if score >= MIN_TRADE_SCORE:
                 b_cat = match_breaking_catalyst(raw["symbol"], raw["name"])
@@ -210,15 +255,18 @@ async def process_pairs(pairs: List[dict]) -> List[dict]:
                 )
                 is_dup, dup_msg = is_duplicate_copycat(raw["name"], raw["symbol"], mint, cat_term)
                 if is_dup:
-                    print(f"[CopycatBlocked] {raw['name']} (${raw['symbol']}) | {dup_msg}")
+                    log.info(f"[CopycatBlocked] {raw['name']} (${raw['symbol']}) | {dup_msg}")
                 else:
                     register_surfaced_leader(raw["name"], raw["symbol"], mint, cat_term)
                     asyncio.create_task(on_new_coin(
-                        session=None, mint=mint,
-                        name=raw["name"], entry_mc=mc,
+                        session=session,
+                        mint=mint,
+                        name=raw["name"],
+                        entry_mc=mc,
                         pair_created_at=(created_ms / 1000) if created_ms else None,
                         is_breaking_hype=bool(b_cat or m_cat),
                         hype_reason=hype_reason,
+                        prefetched_dex_pair=pair,
                     ))
 
     return new_found
@@ -226,13 +274,15 @@ async def process_pairs(pairs: List[dict]) -> List[dict]:
 
 # ── Real-Time Source: PumpPortal WebSocket + On-Chain Bonding Curve ───────────
 async def handle_pumpportal_candidate(tok: IncubatedToken, live_mc_usd: float):
-    """Process a token caught live entering $18.5k-$26k on-chain from PumpPortal."""
+    """Process a token caught live entering the SOL-scaled Golden Discovery Zone on-chain."""
     mint = tok.mint
     if not mint or mint in seen_mints:
         return
     seen_mints.add(mint)
 
-    # Check DexScreener once for any paid profile metadata (image/socials) & 24h wash-trade check
+    session = get_http_session()
+    sol_usd = get_cached_sol_price_usd()
+
     raw = {
         "mint":                       mint,
         "name":                       tok.name,
@@ -250,33 +300,31 @@ async def handle_pumpportal_candidate(tok: IncubatedToken, live_mc_usd: float):
     }
     vol = 0.0
     total_txns = 0
+    best_pair = None
 
-    connector = aiohttp.TCPConnector(ssl=False)
     try:
-        async with aiohttp.ClientSession(headers=HEADERS, connector=connector) as session:
-            async with session.get(
-                DEXSCREENER_PAIRS_URL.format(mint),
-                timeout=aiohttp.ClientTimeout(total=6),
-            ) as resp:
-                if resp.status == 200:
-                    pdata = await resp.json(content_type=None)
-                    pairs = [p for p in (pdata.get("pairs") or []) if p.get("chainId") == "solana"]
-                    if pairs:
-                        best = max(pairs, key=lambda p: (p.get("liquidity") or {}).get("usd") or 0)
-                        dex_raw = pair_to_raw(best)
-                        dex_raw["usd_market_cap"] = live_mc_usd
-                        if not dex_raw.get("created_timestamp"):
-                            dex_raw["created_timestamp"] = tok.created_at * 1000
-                        raw = dex_raw
-                        vol = float((best.get("volume") or {}).get("h24") or 0)
-                        txns = (best.get("txns") or {}).get("h24") or {}
-                        total_txns = int(txns.get("buys") or 0) + int(txns.get("sells") or 0)
+        async with session.get(
+            DEXSCREENER_PAIRS_URL.format(mint),
+            timeout=aiohttp.ClientTimeout(total=6),
+        ) as resp:
+            if resp.status == 200:
+                pdata = await resp.json(content_type=None)
+                pairs = [p for p in (pdata.get("pairs") or []) if p.get("chainId") == "solana"]
+                if pairs:
+                    best_pair = max(pairs, key=lambda p: (p.get("liquidity") or {}).get("usd") or 0)
+                    dex_raw = pair_to_raw(best_pair)
+                    dex_raw["usd_market_cap"] = live_mc_usd
+                    if not dex_raw.get("created_timestamp"):
+                        dex_raw["created_timestamp"] = tok.created_at * 1000
+                    raw = dex_raw
+                    vol = float((best_pair.get("volume") or {}).get("h24") or 0)
+                    txns = (best_pair.get("txns") or {}).get("h24") or {}
+                    total_txns = int(txns.get("buys") or 0) + int(txns.get("sells") or 0)
     except Exception:
         pass
 
-    score, breakdown = score_coin(raw)
+    score, breakdown = score_coin(raw, sol_usd=sol_usd)
 
-    # Apply live Meta-Cluster / Breaking fast-track bonus if matched in PumpPortal
     if tok.is_breaking_hype and tok.hype_reason:
         if "trend_bonus" not in breakdown:
             score = min(100, score + 20)
@@ -289,8 +337,11 @@ async def handle_pumpportal_candidate(tok: IncubatedToken, live_mc_usd: float):
             score -= 100
             breakdown["flags"].append(f"WASH TRADING / BUNDLE DETECTED: Avg trade ${avg_trade:.0f}")
 
+    if score < MIN_SCORE:
+        return
+
     if score >= 70:
-        is_rug, rug_msg = await check_rug_risk(mint, expected_mc=live_mc_usd)
+        is_rug, rug_msg = await check_rug_risk(mint, expected_mc=live_mc_usd, session=session)
         if is_rug:
             score = max(0, score - 50)
             breakdown["flags"].append(f"BUNDLE RISK BLOCKED (-50 pts): {rug_msg}")
@@ -319,23 +370,26 @@ async def handle_pumpportal_candidate(tok: IncubatedToken, live_mc_usd: float):
         "score_breakdown": breakdown,
     }
 
-    if save_coin(record):
+    if await run_db(save_coin, record):
         age_s = time.time() - created_ts
         hype_tag = f" | [HYPE: {tok.hype_reason}]" if tok.is_breaking_hype else ""
-        print(f"[PumpPortal] LIVE HIT | {raw['name']} (${raw['symbol']}) | MC ${live_mc_usd/1000:.1f}k | Age {age_s:.0f}s | Score {score}{hype_tag}")
+        log.info(f"[PumpPortal] LIVE HIT | {raw['name']} (${raw['symbol']}) | MC ${live_mc_usd/1000:.1f}k | Age {age_s:.0f}s | Score {score}{hype_tag}")
         await broadcast({"type": "new_coin", "coin": record})
         if score >= MIN_TRADE_SCORE:
             is_dup, dup_msg = is_duplicate_copycat(raw["name"], raw["symbol"], mint, tok.catalyst_term)
             if is_dup:
-                print(f"[CopycatBlocked] {raw['name']} (${raw['symbol']}) | {dup_msg}")
+                log.info(f"[CopycatBlocked] {raw['name']} (${raw['symbol']}) | {dup_msg}")
             else:
                 register_surfaced_leader(raw["name"], raw["symbol"], mint, tok.catalyst_term)
                 asyncio.create_task(on_new_coin(
-                    session=None, mint=mint,
-                    name=raw["name"], entry_mc=live_mc_usd,
+                    session=session,
+                    mint=mint,
+                    name=raw["name"],
+                    entry_mc=live_mc_usd,
                     pair_created_at=created_ts,
                     is_breaking_hype=tok.is_breaking_hype,
                     hype_reason=tok.hype_reason,
+                    prefetched_dex_pair=best_pair,
                 ))
 
 
@@ -346,47 +400,88 @@ async def poll_search(session: aiohttp.ClientSession, url: str) -> List[dict]:
             if resp.status == 200:
                 data  = await resp.json(content_type=None)
                 pairs = data.get("pairs") or []
-                return await process_pairs(pairs)
+                return await process_pairs(pairs, session)
             elif resp.status == 429:
-                print("[Poll] Rate limited -- waiting 20s")
+                log.warning("[Poll] DexScreener search 429 rate-limited -- waiting 20s")
                 await asyncio.sleep(20)
             else:
-                print(f"[Poll] Search HTTP {resp.status}")
+                log.debug(f"[Poll] Search HTTP {resp.status}")
     except asyncio.CancelledError:
         raise
     except Exception as e:
-        print(f"[Poll] Search error: {e}")
+        log.warning(f"[Poll] Search error: {e}")
     return []
 
 
-# ── Source B: token profiles (newest listings) ─────────────────────────────────
+# ── Source B: BATCHED token profiles & boosts (1-2 calls vs 40 calls!) ────────
 async def poll_profiles(session: aiohttp.ClientSession) -> List[dict]:
-    found = []
-    for endpoint in [DEXSCREENER_PROFILES, DEXSCREENER_BOOSTS]:
+    """Fetch profiles + boosts concurrently, deduplicate unseen mints, and batch-query 30 mints per call."""
+    async def _fetch_list(endpoint: str) -> List[dict]:
         try:
             async with session.get(endpoint, timeout=aiohttp.ClientTimeout(total=10)) as resp:
                 if resp.status == 200:
                     items = await resp.json(content_type=None)
-                    sol_items = [p for p in (items or []) if p.get("chainId") == "solana"]
-                    for item in sol_items[:20]:
-                        addr = item.get("tokenAddress", "")
-                        if addr and addr not in seen_mints:
-                            try:
-                                async with session.get(
-                                    DEXSCREENER_PAIRS_URL.format(addr),
-                                    timeout=aiohttp.ClientTimeout(total=10)
-                                ) as pr:
-                                    if pr.status == 200:
-                                        pdata = await pr.json(content_type=None)
-                                        pairs = pdata.get("pairs") or []
-                                        new = await process_pairs(pairs)
-                                        found.extend(new)
-                            except Exception:
-                                pass
-                            await asyncio.sleep(0.12)
+                    return items if isinstance(items, list) else []
         except asyncio.CancelledError:
             raise
-        except Exception as e:
+        except Exception:
+            pass
+        return []
+
+    prof_items, boost_items = await asyncio.gather(
+        _fetch_list(DEXSCREENER_PROFILES),
+        _fetch_list(DEXSCREENER_BOOSTS),
+    )
+
+    unseen_addrs: List[str] = []
+    seen_local: Set[str] = set()
+    for src in (prof_items, boost_items):
+        sol_count = 0
+        for item in src:
+            if item.get("chainId") != "solana":
+                continue
+            sol_count += 1
+            if sol_count > 25:
+                break
+            addr = item.get("tokenAddress") or ""
+            if addr and addr not in seen_mints and addr not in seen_local:
+                seen_local.add(addr)
+                unseen_addrs.append(addr)
+
+    if not unseen_addrs:
+        return []
+
+    found: List[dict] = []
+    for i in range(0, len(unseen_addrs), DEX_BATCH_SIZE):
+        chunk = unseen_addrs[i : i + DEX_BATCH_SIZE]
+        try:
+            async with session.get(
+                DEXSCREENER_PAIRS_URL.format(",".join(chunk)),
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as pr:
+                if pr.status == 200:
+                    pdata = await pr.json(content_type=None)
+                    pairs = pdata.get("pairs") or []
+                    # Deduplicate by mint picking highest-liquidity pair before processing
+                    best_by_mint: Dict[str, dict] = {}
+                    for p in pairs:
+                        if p.get("chainId") != "solana":
+                            continue
+                        m = (p.get("baseToken") or {}).get("address") or ""
+                        if not m:
+                            continue
+                        liq = float((p.get("liquidity") or {}).get("usd") or 0)
+                        prev = best_by_mint.get(m)
+                        if prev is None or liq > float((prev.get("liquidity") or {}).get("usd") or 0):
+                            best_by_mint[m] = p
+                    new = await process_pairs(list(best_by_mint.values()), session)
+                    found.extend(new)
+                elif pr.status == 429:
+                    log.warning("[Poll] DexScreener profiles batch 429 -- pausing 10s")
+                    await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
             pass
     return found
 
@@ -394,56 +489,49 @@ async def poll_profiles(session: aiohttp.ClientSession) -> List[dict]:
 # ── Main poll loop ─────────────────────────────────────────────────────────────
 async def poll_loop():
     global search_idx
-    connector  = aiohttp.TCPConnector(ssl=False)
+    session = get_http_session()
     poll_count = 0
 
-    async with aiohttp.ClientSession(headers=HEADERS, connector=connector) as session:
-        while True:
-            found = []
-            try:
-                # Always check profiles endpoint (best source for brand new coins)
-                found = await poll_profiles(session)
-                # Also run a keyword search every poll for extra coverage
-                url = SEARCH_QUERIES[search_idx % len(SEARCH_QUERIES)]
-                search_idx += 1
-                keyword_found = await poll_search(session, url)
-                # Merge results (dedup handled by seen_mints)
-                found.extend(keyword_found)
+    while True:
+        found = []
+        try:
+            found = await poll_profiles(session)
+            url = SEARCH_QUERIES[search_idx % len(SEARCH_QUERIES)]
+            search_idx += 1
+            keyword_found = await poll_search(session, url)
+            found.extend(keyword_found)
 
-                for coin in found:
-                    await broadcast({"type": "new_coin", "coin": coin})
+            for coin in found:
+                await broadcast({"type": "new_coin", "coin": coin})
 
-                if found:
-                    print(f"[Poll] #{poll_count} -- {len(found)} saved | {len(seen_mints)} seen total")
-                elif poll_count % 5 == 0:
-                    print(f"[Poll] #{poll_count} -- scanning... | {len(seen_mints)} seen, {len(seen_mints) - len(found)} rejected by score")
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                print(f"[Poll] Unexpected error: {e}")
+            if found:
+                log.info(f"[Poll] #{poll_count} -- {len(found)} saved | {len(seen_mints)} seen total")
+            elif poll_count % 12 == 0:
+                log.info(f"[Poll] #{poll_count} -- scanning... | {len(seen_mints)} seen")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.error(f"[Poll] Unexpected error: {e}")
 
-            poll_count += 1
-            await asyncio.sleep(POLL_INTERVAL)
+        poll_count += 1
+        await asyncio.sleep(POLL_INTERVAL)
 
 
 # ── Outcome tracking loop ──────────────────────────────────────────────────────
 async def track_loop():
-    # Run immediately on startup to catch up on any missed snapshots
-    await asyncio.sleep(5)  # short delay to let server fully boot first
+    await asyncio.sleep(5)
     while True:
         try:
             n = await run_outcome_update()
             if n:
-                stats = get_stats()
+                stats = await _build_full_stats()
                 await broadcast({"type": "stats_update", "stats": stats})
-                print(f"[Track] Updated {n} MC snapshot(s)")
-            else:
-                print("[Track] Checked outcomes -- no new snapshots due yet")
+                log.info(f"[Track] Updated {n} due MC snapshot(s) in batch")
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            print(f"[Track] Error: {e}")
-        await asyncio.sleep(TRACK_INTERVAL)  # then wait 5 minutes between each run
+            log.error(f"[Track] Error: {e}")
+        await asyncio.sleep(TRACK_INTERVAL)
 
 
 async def news_loop():
@@ -454,23 +542,35 @@ async def news_loop():
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            print(f"[News] Error: {e}")
+            log.error(f"[News] Error: {e}")
         await asyncio.sleep(5 * 60)
 
 
+async def _build_full_stats() -> dict:
+    """Non-blocking combined stats payload for `/api/stats` and WebSocket pushes."""
+    stats, paper_stats = await asyncio.gather(
+        run_db(get_stats),
+        run_db(get_paper_stats),
+    )
+    stats["paper"] = paper_stats
+    stats["sol_price_usd"] = round(get_cached_sol_price_usd(), 2)
+    stats["wallet_health"] = get_wallet_health_summary()
+    return stats
 
 
 # ── Lifespan ──────────────────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    init_db()
-    init_paper_db()
-    init_creator_db()
-    for coin in get_recent_coins(limit=5000):
+    await run_db(init_db)
+    await run_db(init_paper_db)
+    await run_db(init_creator_db)
+    recent = await run_db(get_recent_coins, 5000, 0)
+    for coin in recent:
         seen_mints.add(coin["mint"])
-    print(f"[Boot] {len(seen_mints)} existing coins pre-loaded")
+    log.info(f"[Boot] {len(seen_mints)} existing coins pre-loaded (indexed WAL SQLite)")
 
-    # Fetch trending data immediately on boot
+    # Warm shared HTTP pool & fetch trends on boot
+    get_http_session()
     await refresh_trends()
 
     poll_task    = asyncio.create_task(poll_loop())
@@ -480,30 +580,34 @@ async def lifespan(app: FastAPI):
     news_ws_task = asyncio.create_task(run_news_ws_loop())
     trader_task  = asyncio.create_task(monitor_loop())
     whale_task   = asyncio.create_task(monitor_whale())
-    mode = 'PAPER' if PAPER_MODE else 'LIVE MAINNET'
+
+    mode = "PAPER" if PAPER_MODE else "LIVE MAINNET"
+    alert_txt = "ON" if alerts_configured() else "OFF (configure Discord/Telegram in .env)"
     if PAPER_MODE:
-        print(f"[Boot] AutoTrader started in {mode} mode ({TRADE_AMOUNT_SOL} SOL per trade) | Live Swap Engine: STANDBY")
+        log.info(f"[Boot] AutoTrader started in {mode} mode ({TRADE_AMOUNT_SOL} SOL/trade) | Live Swap Engine: STANDBY | Alerts: {alert_txt}")
     else:
         pk = SWAP_CFG.wallet_pubkey
         cap_txt = f" | SmokeCap={SWAP_CFG.live_smoke_max_trades}" if SWAP_CFG.live_smoke_max_trades > 0 else ""
-        print(f"[Boot] AutoTrader started in {mode} mode ({TRADE_AMOUNT_SOL} SOL/trade | MaxOpen={SWAP_CFG.live_max_open_trades}{cap_txt} | Wallet {pk[:6]}..{pk[-4:]} | Router={SWAP_CFG.router_mode})")
-    print("[Boot] PumpPortal real-time WebSocket + Meta-Cluster Radar + TreeNews <1s WS started")
-    print("[Boot] Background tasks started")
-    print("[Boot] Open http://localhost:8000 in your browser")
+        log.info(
+            f"[Boot] AutoTrader started in {mode} mode ({TRADE_AMOUNT_SOL} SOL/trade | MaxOpen={SWAP_CFG.live_max_open_trades}{cap_txt} "
+            f"| Wallet {pk[:6]}..{pk[-4:]} | Router={SWAP_CFG.router_mode} | Sender={SWAP_CFG.sender_region.upper()} | Alerts: {alert_txt})"
+        )
+    log.info("[Boot] PumpPortal WS + Helius Whale WS + Meta-Cluster Radar + TreeNews <1s WS + Shared HTTP Pool started")
+    log.info("[Boot] Open http://localhost:8000 in your browser")
 
     yield
 
-    poll_task.cancel()
-    pump_task.cancel()
-    track_task.cancel()
-    news_task.cancel()
-    news_ws_task.cancel()
-    trader_task.cancel()
-    whale_task.cancel()
+    for t in (poll_task, pump_task, track_task, news_task, news_ws_task, trader_task, whale_task):
+        t.cancel()
+    await asyncio.gather(
+        poll_task, pump_task, track_task, news_task, news_ws_task, trader_task, whale_task,
+        return_exceptions=True,
+    )
+    await close_http_session()
 
 
 # ── FastAPI app ────────────────────────────────────────────────────────────────
-app = FastAPI(title="Memecoin Tracker", lifespan=lifespan)
+app = FastAPI(title="APEX Memecoin Tracker", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=FRONTEND_DIR), name="static")
 
 
@@ -514,23 +618,23 @@ async def root():
 
 @app.get("/api/coins")
 async def api_coins(limit: int = 150, offset: int = 0):
-    return JSONResponse(get_recent_coins(limit, offset))
+    return JSONResponse(await run_db(get_recent_coins, limit, offset))
 
 
 @app.get("/api/biggest_winners")
 async def api_biggest_winners(limit: int = 50):
-    return JSONResponse(get_biggest_winners(limit))
+    return JSONResponse(await run_db(get_biggest_winners, limit))
 
 
 @app.get("/api/stats")
 async def api_stats():
-    stats = get_stats()
-    stats["paper"] = get_paper_stats()
-    return JSONResponse(stats)
+    return JSONResponse(await _build_full_stats())
+
 
 @app.get("/api/paper_trades")
 async def api_paper_trades(limit: int = 50):
-    return JSONResponse(get_recent_paper_trades(limit))
+    return JSONResponse(await run_db(get_recent_paper_trades, limit))
+
 
 @app.get("/api/export_db")
 async def api_export_db():
@@ -545,9 +649,10 @@ async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
     ws_clients.add(ws)
     try:
-        coins = get_recent_coins(limit=50)
-        stats = get_stats()
-        stats["paper"] = get_paper_stats()
+        coins, stats = await asyncio.gather(
+            run_db(get_recent_coins, 50, 0),
+            _build_full_stats(),
+        )
         await ws.send_text(json.dumps({"type": "initial", "coins": coins, "stats": stats}))
         while True:
             await ws.receive_text()
@@ -557,7 +662,6 @@ async def websocket_endpoint(ws: WebSocket):
         ws_clients.discard(ws)
 
 
-# ── Entry point ───────────────────────────────────────────────────────────────
 if __name__ == "__main__":
     import uvicorn
     uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")

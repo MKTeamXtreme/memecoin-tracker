@@ -3,5 +3,11 @@ __pycache__/
 venv/
 env/
 .env
-# Note: We ignore the database file so your git repository doesn't get clogged with constant database updates.
+logs/
+scratch/
+server.log
+# Ignore SQLite databases so git stays clean
+*.db
 data/*.db
+data/*.db-wal
+data/*.db-shm

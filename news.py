@@ -13,6 +13,9 @@ import time
 from typing import Dict, List, Optional, Set, Tuple
 
 import aiohttp
+from runtime import get_http_session, get_logger
+
+log = get_logger("News")
 
 TREENEWS_WS_URL   = "wss://news.treeofalpha.com/ws"
 TREENEWS_REST_URL = "https://news.treeofalpha.com/api/news?limit=100"
@@ -247,7 +250,7 @@ def _ingest_news_item(item: dict, is_seed: bool = False):
 
     _prune_expired_catalysts(now)
     if armed and not is_seed:
-        print(f"[BreakingNews] ARMED {armed[:5]} | {source}: {clean_hl}")
+        log.info(f"[BreakingNews] ARMED {armed[:5]} | {source}: {clean_hl}")
 
 
 async def _fetch_coingecko_trending(session: aiohttp.ClientSession) -> Set[str]:
@@ -288,52 +291,50 @@ async def _seed_treenews_rest(session: aiohttp.ClientSession):
 
 
 async def refresh_trends():
-    """Refresh CoinGecko trending + sync TreeNews REST baseline/fallback."""
+    """Refresh CoinGecko trending + sync TreeNews REST baseline/fallback via shared HTTP pool."""
     global _trending_symbols, _last_refresh
 
-    connector = aiohttp.TCPConnector(ssl=False)
-    async with aiohttp.ClientSession(connector=connector) as session:
-        trending, _ = await asyncio.gather(
-            _fetch_coingecko_trending(session),
-            _seed_treenews_rest(session),
-        )
+    session = get_http_session()
+    trending, _ = await asyncio.gather(
+        _fetch_coingecko_trending(session),
+        _seed_treenews_rest(session),
+    )
 
     _trending_symbols = trending
     _prune_expired_catalysts()
     _last_refresh = time.time()
-    print(
-        f"[News] Refreshed — {len(_trending_symbols)} CoinGecko trending, "
+    log.info(
+        f"Refreshed — {len(_trending_symbols)} CoinGecko trending, "
         f"{len(_breaking_catalysts)} live breaking catalysts (<15m) | {len(_baseline_terms)} baseline terms"
     )
 
 
 async def run_news_ws_loop():
     """Persistent sub-second TreeNews WebSocket listener."""
-    connector = aiohttp.TCPConnector(ssl=False)
-    async with aiohttp.ClientSession(connector=connector) as session:
-        while True:
-            try:
-                async with session.ws_connect(
-                    TREENEWS_WS_URL,
-                    headers=HEADERS,
-                    heartbeat=25,
-                    timeout=aiohttp.ClientTimeout(total=20),
-                ) as ws:
-                    print("[BreakingNews] Connected live to wss://news.treeofalpha.com/ws (<1s feed)")
-                    async for msg in ws:
-                        if msg.type == aiohttp.WSMsgType.TEXT:
-                            try:
-                                data = json.loads(msg.data)
-                                _ingest_news_item(data, is_seed=False)
-                            except Exception:
-                                continue
-                        elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
-                            break
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                print(f"[BreakingNews] WS reconnecting after error: {e}")
-                await asyncio.sleep(5)
+    session = get_http_session()
+    while True:
+        try:
+            async with session.ws_connect(
+                TREENEWS_WS_URL,
+                headers=HEADERS,
+                heartbeat=25,
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as ws:
+                log.info("Connected live to wss://news.treeofalpha.com/ws (<1s feed)")
+                async for msg in ws:
+                    if msg.type == aiohttp.WSMsgType.TEXT:
+                        try:
+                            data = json.loads(msg.data)
+                            _ingest_news_item(data, is_seed=False)
+                        except Exception:
+                            continue
+                    elif msg.type in (aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                        break
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning(f"[BreakingNews] WS reconnecting after error: {e}")
+            await asyncio.sleep(5)
 
 
 def match_breaking_catalyst(symbol: str, name: str) -> Optional[dict]:
