@@ -18,9 +18,12 @@ import time
 from typing import Dict, List, Set
 
 import aiohttp
+import sqlite3
+import tempfile
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -636,12 +639,32 @@ async def api_paper_trades(limit: int = 50):
     return JSONResponse(await run_db(get_recent_paper_trades, limit))
 
 
+def _create_clean_db_snapshot(src_path: str) -> str:
+    """Create a 100% consistent online SQLite backup snapshot safe under WAL mode."""
+    fd, tmp_path = tempfile.mkstemp(prefix="coins_export_", suffix=".db")
+    os.close(fd)
+    src = sqlite3.connect(src_path, timeout=30.0)
+    dst = sqlite3.connect(tmp_path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    return tmp_path
+
+
 @app.get("/api/export_db")
 async def api_export_db():
     db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "coins.db")
-    if os.path.exists(db_path):
-        return FileResponse(db_path, filename="coins.db", media_type="application/octet-stream")
-    return JSONResponse({"error": "Database not found"}, status_code=404)
+    if not os.path.exists(db_path):
+        return JSONResponse({"error": "Database not found"}, status_code=404)
+    snap_path = await run_db(_create_clean_db_snapshot, db_path)
+    return FileResponse(
+        snap_path,
+        filename="coins.db",
+        media_type="application/octet-stream",
+        background=BackgroundTask(lambda p=snap_path: os.path.exists(p) and os.remove(p)),
+    )
 
 
 @app.websocket("/ws")
